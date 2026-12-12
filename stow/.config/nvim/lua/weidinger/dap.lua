@@ -50,16 +50,17 @@ end
 require("nvim-dap-virtual-text").setup({ enabled = true })
 
 -- python
-require("dap-python").setup(vim.g.python3_host_prog)
-dap.configurations.python = {} -- Remove default config
-table.insert(dap.configurations.python, {
-    type = "python",
-    request = "launch",
-    name = "Launch Module",
-    program = "${file}",
-    args = { "-m" },
-    python = vim.g.python3_host_prog,
-})
+require("dap-python").setup("uv")
+-- require("dap-python").setup(vim.g.python3_host_prog)
+-- dap.configurations.python = {} -- Remove default config
+-- table.insert(dap.configurations.python, {
+--     type = "python",
+--     request = "launch",
+--     name = "Launch Module",
+--     program = "${file}",
+--     args = { "-m" },
+--     python = vim.g.python3_host_prog,
+-- })
 -- node
 local debuggerPath = vim.fn.stdpath("data") .. "/debugger/vscode-js-debug/dist/src/dapDebugServer.js"
 dap.adapters["pwa-node"] = {
