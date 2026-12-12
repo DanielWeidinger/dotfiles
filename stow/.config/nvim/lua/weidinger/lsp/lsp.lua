@@ -4,6 +4,12 @@ vim.lsp.config("basedpyright", {
         basedpyright = {
             analysis = {
                 typeCheckingMode = "basic",
+                exclude = {
+                    "**/*.ipynb",
+                    "**/node_modules",
+                    "**/__pycache__",
+                    "**/.*",
+                },
             },
         },
     },
@@ -63,3 +69,12 @@ vim.lsp.enable("texlab")
 vim.lsp.enable("clangd")
 
 vim.lsp.enable("csharp_ls")
+vim.lsp.config("csharp_ls", {
+    settings = {
+        csharp = {
+            analyzersEnabled = true,
+        },
+    },
+})
+
+vim.lsp.enable("oxlint")

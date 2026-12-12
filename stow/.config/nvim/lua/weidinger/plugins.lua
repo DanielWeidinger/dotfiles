@@ -131,12 +131,6 @@ return packer.startup(function(use)
     use({
         "stevearc/conform.nvim",
     }) -- Formatting
-    use({
-        "esmuellert/nvim-eslint",
-        config = function()
-            require("nvim-eslint").setup({})
-        end,
-    }) -- Formatting
 
     -- Autocomple + Sources
     use("hrsh7th/nvim-cmp")

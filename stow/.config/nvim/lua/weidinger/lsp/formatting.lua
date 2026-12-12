@@ -14,5 +14,6 @@ require("conform").setup({
         typescript = { "prettierd", "prettier", "ts_ls", stop_after_first = true },
         typescriptreact = { "prettierd", "prettier", "ts_ls", stop_after_first = true },
         json = { "prettierd", "prettier", "ts_ls", stop_after_first = true },
+        jsonc = { "prettierd", "prettier", stop_after_first = true },
     },
 })
