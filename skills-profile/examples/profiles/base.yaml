@@ -1,0 +1,5 @@
+name: base
+description: Common development skills
+skills:
+  - code-review
+  - debugging

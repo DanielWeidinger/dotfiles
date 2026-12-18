@@ -1,0 +1,9 @@
+name: fullstack
+description: Full-stack development
+extends:
+  - frontend
+  - backend
+skills:
+  - docker
+exclude:
+  - terraform

@@ -1,0 +1,1249 @@
+#!/usr/bin/env bash
+#
+# skills-profile - activate AI agent skills from a central repository through
+# composable YAML profiles.
+#
+# Every selected skill is symlinked individually into the skill discovery
+# directories of Claude Code, Codex, Antigravity and other compatible agents.
+# Run `skills-profile help` for usage, see skills-profile/README.md in the
+# dotfiles repository for details.
+#
+# Requirements:
+#   bash >= 3.2   (the macOS system bash is sufficient)
+#   yq   v4       Mike Farah's implementation: https://github.com/mikefarah/yq
+#   git           optional, used to find the project root
+
+set -euo pipefail
+# All lists in this script are newline-separated strings of validated names,
+# so words are split on newlines only.
+IFS=$'\n'
+
+# ---------------------------------------------------------------------------
+# Agent skill directories
+# ---------------------------------------------------------------------------
+# Each selected skill is linked as <base>/<dir>/<skill> -> $SKILLS_HOME/skills/<skill>,
+# where <base> is the project root (local scope) or $HOME (global scope).
+# To support another agent, add its skill directory to the lists below.
+#
+# Verified against the official documentation (2026-12):
+#   .agents/skills  OpenAI Codex, Google Antigravity and other agents using the
+#                   shared .agents convention (project and ~/.agents/skills)
+#   .claude/skills  Claude Code (project and ~/.claude/skills)
+LOCAL_TARGET_DIRS=(
+    ".agents/skills"
+    ".claude/skills"
+)
+GLOBAL_TARGET_DIRS=(
+    ".agents/skills"
+    ".claude/skills"
+)
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+SKILLS_HOME=${SKILLS_HOME:-$HOME/agent-skills}
+CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}
+
+LOCAL_CONFIG_NAME=".skills.yaml"
+LOCAL_MANIFEST_NAME=".skills.manifest"
+
+NAME_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+PROFILE_KEYS=$'name\ndescription\nextends\nskills\nexclude'
+CONFIG_KEYS=$'profiles\ninclude\nexclude'
+
+EXIT_ERROR=1    # invalid configuration, failed operation, doctor found problems
+EXIT_USAGE=2    # invalid command line
+EXIT_CONFLICT=3 # finished, but conflicting paths were left untouched
+
+NL=$'\n'
+TAB=$'\t'
+
+SCOPE=local
+DRY_RUN=0
+VERBOSE=0
+SKILLS_DIR=""
+PROFILES_DIR=""
+
+usage() {
+    cat <<'EOF'
+skills-profile - activate AI agent skills through composable profiles
+
+Usage: skills-profile <command> [arguments] [options]
+
+Commands:
+  list                      List available profiles
+  skills                    List available skills
+  show <profile>            Show a profile and its resolved skills
+  use <profile>...          Activate profiles, replacing the selection and overrides
+  add <profile>...          Add profiles to the current selection
+  remove <profile>...       Remove profiles from the current selection
+  enable <skill>...         Include individual skills
+  disable <skill>...        Exclude individual skills, including inherited ones
+  status                    Show the selection and the state of its links
+  sync                      Reapply the configuration and repair managed links
+  reset                     Remove all managed links and clear the selection
+  doctor                    Validate profiles, skills, configuration and links
+  help                      Show this help
+
+Options (before or after the command):
+  -g, --global              Operate on the global scope instead of the project
+  -n, --dry-run             Show what would change without changing anything
+  -v, --verbose             Show every file operation
+  -h, --help                Show this help
+
+Scopes:
+  local   Project root (git root, or the current directory outside git).
+          Config: <root>/.skills.yaml   Links: <root>/.agents/skills, <root>/.claude/skills
+  global  Config: ${XDG_CONFIG_HOME:-~/.config}/skills-profile/config.yaml
+          Links: ~/.agents/skills, ~/.claude/skills
+
+Environment:
+  SKILLS_HOME   Central skill repository (default: ~/agent-skills)
+  NO_COLOR      Disable colored output
+
+Exit codes: 0 success, 1 error, 2 usage error, 3 conflicts left untouched.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+setup_colors() {
+    C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW=""
+    E_RESET="" E_RED="" E_YELLOW=""
+    if [ -z "${NO_COLOR:-}" ] && [ -t 1 ]; then
+        C_RESET=$'\033[0m' C_BOLD=$'\033[1m' C_DIM=$'\033[2m'
+        C_RED=$'\033[31m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m'
+    fi
+    if [ -z "${NO_COLOR:-}" ] && [ -t 2 ]; then
+        E_RESET=$'\033[0m' E_RED=$'\033[31m' E_YELLOW=$'\033[33m'
+    fi
+}
+
+say() {
+    printf '%s\n' "$1"
+}
+
+note() {
+    if [ "$VERBOSE" -eq 1 ]; then
+        printf '%s%s%s\n' "$C_DIM" "$1" "$C_RESET"
+    fi
+}
+
+warn() {
+    printf '%swarning:%s %s\n' "$E_YELLOW" "$E_RESET" "$1" >&2
+}
+
+die() {
+    printf '%serror:%s %s\n' "$E_RED" "$E_RESET" "$1" >&2
+    exit "${2:-$EXIT_ERROR}"
+}
+
+# Print a path with $HOME shortened to ~.
+pretty_path() {
+    case $1 in
+        "$HOME") printf '~' ;;
+        "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# plural COUNT WORD -> "1 skill", "2 skills"
+plural() {
+    if [ "$1" -eq 1 ]; then printf '%s %s' "$1" "$2"; else printf '%s %ss' "$1" "$2"; fi
+}
+
+# ---------------------------------------------------------------------------
+# Newline-separated lists
+# ---------------------------------------------------------------------------
+list_has() {
+    case "$NL$1$NL" in
+        *"$NL$2$NL"*) return 0 ;;
+    esac
+    return 1
+}
+
+list_add() {
+    if [ -z "$1" ]; then
+        printf '%s' "$2"
+    elif list_has "$1" "$2"; then
+        printf '%s' "$1"
+    else
+        printf '%s\n%s' "$1" "$2"
+    fi
+}
+
+list_union() {
+    local result=$1 item
+    for item in $2; do
+        result=$(list_add "$result" "$item")
+    done
+    printf '%s' "$result"
+}
+
+list_minus() {
+    local result="" item
+    for item in $1; do
+        if ! list_has "$2" "$item"; then
+            result=$(list_add "$result" "$item")
+        fi
+    done
+    printf '%s' "$result"
+}
+
+list_count() {
+    local count=0 item
+    for item in $1; do
+        count=$((count + 1))
+    done
+    printf '%s' "$count"
+}
+
+list_join() {
+    local result="" item
+    for item in $1; do
+        result="${result:+$result$2}$item"
+    done
+    printf '%s' "$result"
+}
+
+valid_name() {
+    [[ $1 =~ $NAME_PATTERN ]]
+}
+
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
+require_yq() {
+    local version
+    if ! command -v yq >/dev/null 2>&1; then
+        die "yq is required but was not found in PATH.
+  Install Mike Farah's yq v4: 'brew install yq' (macOS), 'pacman -S go-yq' (Arch),
+  or a binary from https://github.com/mikefarah/yq/releases"
+    fi
+    version=$(yq --version 2>&1 || true)
+    case $version in
+        *mikefarah*" v4."*) ;;
+        *) die "incompatible yq at $(command -v yq): ${version:-unknown version}
+  skills-profile needs Mike Farah's yq v4 (https://github.com/mikefarah/yq)." ;;
+    esac
+}
+
+setup_repository() {
+    if [ ! -d "$SKILLS_HOME" ]; then
+        die "skill repository not found: $(pretty_path "$SKILLS_HOME")
+  Create it, or set SKILLS_HOME to its location."
+    fi
+    SKILLS_HOME=$(cd "$SKILLS_HOME" && pwd)
+    SKILLS_DIR="$SKILLS_HOME/skills"
+    PROFILES_DIR="$SKILLS_HOME/profiles"
+    [ -d "$SKILLS_DIR" ] || die "missing skills directory: $(pretty_path "$SKILLS_DIR")"
+    [ -d "$PROFILES_DIR" ] || die "missing profiles directory: $(pretty_path "$PROFILES_DIR")"
+}
+
+# Sets BASE, CONFIG_FILE, MANIFEST_FILE and TARGETS for the selected scope.
+setup_scope() {
+    local root="" dir
+    TARGETS=""
+    if [ "$SCOPE" = global ]; then
+        BASE=$HOME
+        CONFIG_FILE="$CONFIG_HOME/skills-profile/config.yaml"
+        MANIFEST_FILE="$STATE_HOME/skills-profile/global.manifest"
+        for dir in "${GLOBAL_TARGET_DIRS[@]}"; do
+            TARGETS=$(list_add "$TARGETS" "$dir")
+        done
+        return 0
+    fi
+
+    if command -v git >/dev/null 2>&1; then
+        root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+    fi
+    BASE=${root:-$(pwd)}
+    if [ "$(cd "$BASE" && pwd -P)" = "$(cd "$HOME" && pwd -P)" ]; then
+        die "the project root is your home directory, where local links would mix with global ones.
+  Run this inside a project, or use --global."
+    fi
+    CONFIG_FILE="$BASE/$LOCAL_CONFIG_NAME"
+    MANIFEST_FILE="$BASE/$LOCAL_MANIFEST_NAME"
+    for dir in "${LOCAL_TARGET_DIRS[@]}"; do
+        TARGETS=$(list_add "$TARGETS" "$dir")
+    done
+}
+
+# ---------------------------------------------------------------------------
+# YAML (read through yq only; content is never evaluated as shell code)
+# ---------------------------------------------------------------------------
+
+# yaml_check_file FILE ALLOWED_KEYS: FILE must be empty or a single mapping
+# that uses only ALLOWED_KEYS.
+yaml_check_file() {
+    local file=$1 allowed=$2 out key
+    if ! out=$(yq -r 'tag' "$file" 2>&1); then
+        die "invalid YAML in $(pretty_path "$file"): ${out#Error: }"
+    fi
+    case $out in
+        '!!map') ;;
+        '!!null' | '') return 0 ;;
+        *) die "$(pretty_path "$file") must contain a single YAML mapping" ;;
+    esac
+    out=$(yq -r 'keys | .[]' "$file") || die "cannot read $(pretty_path "$file")"
+    for key in $out; do
+        if ! list_has "$allowed" "$key"; then
+            die "$(pretty_path "$file"): unknown key '$key' (allowed: $(list_join "$allowed" ", "))"
+        fi
+    done
+}
+
+# yaml_scalar FILE KEY -> YAML_SCALAR (empty when the key is missing)
+yaml_scalar() {
+    local file=$1 key=$2 tag
+    YAML_SCALAR=""
+    tag=$(yq -r ".$key | tag" "$file") || die "cannot read $(pretty_path "$file")"
+    case $tag in
+        '!!null') return 0 ;;
+        '!!str' | '!!int' | '!!float' | '!!bool') ;;
+        *) die "$(pretty_path "$file"): '$key' must be a single line of text" ;;
+    esac
+    YAML_SCALAR=$(yq -r ".$key" "$file") || die "cannot read $(pretty_path "$file")"
+}
+
+# yaml_list FILE KEY -> YAML_LIST (validated, deduplicated names)
+yaml_list() {
+    local file=$1 key=$2 out line tag value
+    YAML_LIST=""
+    tag=$(yq -r ".$key | tag" "$file") || die "cannot read $(pretty_path "$file")"
+    case $tag in
+        '!!null') return 0 ;;
+        '!!seq') ;;
+        *) die "$(pretty_path "$file"): '$key' must be a list" ;;
+    esac
+    out=$(yq -r ".${key}[] | tag + \" \" + to_string" "$file") || die "cannot read $(pretty_path "$file")"
+    for line in $out; do
+        tag=${line%% *}
+        value=${line#* }
+        case $tag in
+            '!!str' | '!!int') ;;
+            *) die "$(pretty_path "$file"): entries of '$key' must be plain names (found: $line)" ;;
+        esac
+        if ! valid_name "$value"; then
+            die "$(pretty_path "$file"): invalid name '$value' in '$key' (allowed: letters, digits, '.', '_', '-')"
+        fi
+        YAML_LIST=$(list_add "$YAML_LIST" "$value")
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Skills and profiles
+# ---------------------------------------------------------------------------
+skill_exists() {
+    valid_name "$1" && [ -f "$SKILLS_DIR/$1/SKILL.md" ]
+}
+
+# require_skill NAME CONTEXT
+require_skill() {
+    if ! valid_name "$1"; then
+        die "invalid skill name '$1'$2"
+    elif [ ! -d "$SKILLS_DIR/$1" ]; then
+        die "unknown skill '$1'$2 (no $(pretty_path "$SKILLS_DIR/$1"))"
+    elif [ ! -f "$SKILLS_DIR/$1/SKILL.md" ]; then
+        die "skill '$1'$2 has no SKILL.md"
+    fi
+}
+
+# load_profile NAME -> P_DESCRIPTION, P_EXTENDS, P_SKILLS, P_EXCLUDE
+load_profile() {
+    local name=$1 file skill
+    valid_name "$name" || die "invalid profile name '$name'"
+    file="$PROFILES_DIR/$name.yaml"
+    [ -f "$file" ] || die "unknown profile '$name' (no $(pretty_path "$file"))"
+    yaml_check_file "$file" "$PROFILE_KEYS"
+    yaml_scalar "$file" name
+    if [ -n "$YAML_SCALAR" ] && [ "$YAML_SCALAR" != "$name" ]; then
+        die "$(pretty_path "$file"): name '$YAML_SCALAR' does not match the file name '$name'"
+    fi
+    yaml_scalar "$file" description
+    P_DESCRIPTION=$YAML_SCALAR
+    yaml_list "$file" extends
+    P_EXTENDS=$YAML_LIST
+    yaml_list "$file" skills
+    P_SKILLS=$YAML_LIST
+    yaml_list "$file" exclude
+    P_EXCLUDE=$YAML_LIST
+    for skill in $P_SKILLS; do
+        require_skill "$skill" " in profile '$name'"
+    done
+}
+
+# resolve_profile NAME CHAIN -> RESOLVED; adds every ancestor to INHERITED.
+# Parents are resolved first, then the profile's own skills are added and
+# finally its exclusions are applied. CHAIN is the path of profiles that led
+# here and is used to detect circular inheritance.
+resolve_profile() {
+    local name=$1 chain=$2 parents skills excludes parent merged=""
+    if list_has "$chain" "$name"; then
+        die "circular profile inheritance: $(list_join "$chain" " -> ") -> $name"
+    fi
+    chain=$(list_add "$chain" "$name")
+    load_profile "$name"
+    parents=$P_EXTENDS
+    skills=$P_SKILLS
+    excludes=$P_EXCLUDE
+    for parent in $parents; do
+        resolve_profile "$parent" "$chain"
+        merged=$(list_union "$merged" "$RESOLVED")
+        INHERITED=$(list_add "$INHERITED" "$parent")
+    done
+    merged=$(list_union "$merged" "$skills")
+    RESOLVED=$(list_minus "$merged" "$excludes")
+}
+
+# ---------------------------------------------------------------------------
+# Configuration (human-editable selection)
+# ---------------------------------------------------------------------------
+
+# load_config -> CFG_PROFILES, CFG_INCLUDE, CFG_EXCLUDE
+load_config() {
+    CFG_PROFILES="" CFG_INCLUDE="" CFG_EXCLUDE=""
+    if [ ! -e "$CONFIG_FILE" ]; then
+        return 0
+    fi
+    [ -f "$CONFIG_FILE" ] || die "$(pretty_path "$CONFIG_FILE") is not a regular file"
+    yaml_check_file "$CONFIG_FILE" "$CONFIG_KEYS"
+    yaml_list "$CONFIG_FILE" profiles
+    CFG_PROFILES=$YAML_LIST
+    yaml_list "$CONFIG_FILE" include
+    CFG_INCLUDE=$YAML_LIST
+    yaml_list "$CONFIG_FILE" exclude
+    CFG_EXCLUDE=$YAML_LIST
+}
+
+# compute_selection -> SELECTED, PROFILE_SKILLS, INHERITED
+# Profiles are resolved independently and combined by union, then manual
+# inclusions are added and manual exclusions (which always win) removed.
+compute_selection() {
+    local profile skill
+    PROFILE_SKILLS="" INHERITED=""
+    for profile in $CFG_PROFILES; do
+        resolve_profile "$profile" ""
+        PROFILE_SKILLS=$(list_union "$PROFILE_SKILLS" "$RESOLVED")
+    done
+    for skill in $CFG_INCLUDE; do
+        require_skill "$skill" " (included in $(pretty_path "$CONFIG_FILE"))"
+    done
+    INHERITED=$(list_minus "$INHERITED" "$CFG_PROFILES")
+    SELECTED=$(list_union "$PROFILE_SKILLS" "$CFG_INCLUDE")
+    SELECTED=$(list_minus "$SELECTED" "$CFG_EXCLUDE")
+}
+
+# write_file FILE CONTENT: replace FILE atomically. A symlinked file (for
+# example a config managed by stow) is written through, keeping the link.
+write_file() {
+    local file=$1 content=$2 dir tmp
+    dir=$(dirname "$file")
+    mkdir -p -- "$dir"
+    if [ -L "$file" ]; then
+        printf '%s\n' "$content" >"$file"
+        return 0
+    fi
+    tmp=$(mktemp "$dir/.skills-profile.XXXXXX")
+    if printf '%s\n' "$content" >"$tmp" && chmod 644 "$tmp" && mv -f -- "$tmp" "$file"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    die "could not write $(pretty_path "$file")"
+}
+
+# Write CFG_* to the config file, keeping comments, unless nothing changed.
+save_config() {
+    local expr new old=""
+    expr='.profiles = (strenv(SP_PROFILES) | split(",") | map(select(. != "")))
+        | .include = (strenv(SP_INCLUDE) | split(",") | map(select(. != "")))
+        | .exclude = (strenv(SP_EXCLUDE) | split(",") | map(select(. != "")))
+        | (.profiles, .include, .exclude) style=""
+        | del(.[] | select(tag == "!!seq" and length == 0 and key != "profiles"))'
+    export SP_PROFILES SP_INCLUDE SP_EXCLUDE
+    SP_PROFILES=$(list_join "$CFG_PROFILES" ",")
+    SP_INCLUDE=$(list_join "$CFG_INCLUDE" ",")
+    SP_EXCLUDE=$(list_join "$CFG_EXCLUDE" ",")
+    if [ -f "$CONFIG_FILE" ]; then
+        new=$(yq "$expr" "$CONFIG_FILE") || die "could not update $(pretty_path "$CONFIG_FILE")"
+        old=$(cat "$CONFIG_FILE")
+    else
+        new=$(yq -n "$expr") || die "could not create $(pretty_path "$CONFIG_FILE")"
+    fi
+    if [ "$new" = "$old" ]; then
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        note "would write $(pretty_path "$CONFIG_FILE")"
+        return 0
+    fi
+    write_file "$CONFIG_FILE" "$new"
+    note "wrote $(pretty_path "$CONFIG_FILE")"
+}
+
+# ---------------------------------------------------------------------------
+# Ownership manifest (generated; records the links this script created)
+# ---------------------------------------------------------------------------
+# One line per link: <path relative to the scope base><TAB><absolute target>
+
+# A manifest path must be a relative path inside the scope base ending in a
+# valid skill name.
+valid_manifest_path() {
+    case $1 in
+        /* | .. | ../* | */.. | */../*) return 1 ;;
+        */*) ;;
+        *) return 1 ;;
+    esac
+    valid_name "${1##*/}"
+}
+
+# load_manifest -> MANIFEST
+# shellcheck disable=SC2094 # the loop only reads the manifest
+load_manifest() {
+    local line rel target
+    MANIFEST=""
+    [ -f "$MANIFEST_FILE" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+            '' | '#'*) continue ;;
+        esac
+        rel=${line%%"$TAB"*}
+        target=${line#*"$TAB"}
+        if [ "$rel" = "$line" ] || ! valid_manifest_path "$rel" || [ "${target#/}" = "$target" ]; then
+            warn "ignoring invalid entry in $(pretty_path "$MANIFEST_FILE"): $line"
+            continue
+        fi
+        MANIFEST=$(list_add "$MANIFEST" "$rel$TAB$target")
+    done <"$MANIFEST_FILE"
+}
+
+# manifest_lookup REL -> MANIFEST_TARGET (empty if REL is not managed)
+manifest_lookup() {
+    local entry
+    MANIFEST_TARGET=""
+    for entry in $MANIFEST; do
+        if [ "${entry%%"$TAB"*}" = "$1" ]; then
+            MANIFEST_TARGET=${entry#*"$TAB"}
+            return 0
+        fi
+    done
+    return 0
+}
+
+save_manifest() {
+    local content
+    if [ "$DRY_RUN" -eq 1 ]; then
+        return 0
+    fi
+    if [ -z "$NEW_MANIFEST" ]; then
+        if [ -f "$MANIFEST_FILE" ]; then
+            rm -f -- "$MANIFEST_FILE"
+            note "removed $(pretty_path "$MANIFEST_FILE")"
+        fi
+        return 0
+    fi
+    content="# Generated by skills-profile: links it created and may remove. Do not edit.
+$(printf '%s\n' "$NEW_MANIFEST" | LC_ALL=C sort)"
+    if [ -f "$MANIFEST_FILE" ] && [ "$(cat "$MANIFEST_FILE")" = "$content" ]; then
+        return 0
+    fi
+    write_file "$MANIFEST_FILE" "$content"
+    note "wrote $(pretty_path "$MANIFEST_FILE")"
+}
+
+# ---------------------------------------------------------------------------
+# Link planning and application
+# ---------------------------------------------------------------------------
+# A plan line is: action<TAB>skill<TAB>relative path<TAB>detail
+#   ok         link exists and is managed
+#   unmanaged  link already points to the skill, but was not created by us
+#   create     link is missing                 (detail: target)
+#   update     managed link has an old target  (detail: target)
+#   conflict   something else is in the way    (detail: reason)
+#   remove     managed link is no longer wanted (detail: recorded target)
+#   release    managed link was changed by someone else; forget it
+#   forget     managed link is already gone
+
+plan_add() {
+    PLAN="${PLAN:+$PLAN$NL}$1$TAB$2$TAB$3$TAB$4"
+}
+
+# plan_links: compare SELECTED with the filesystem and the manifest -> PLAN.
+# Only reads; nothing is changed here.
+plan_links() {
+    local target_dir skill rel path want current recorded entry wanted_paths=""
+    PLAN=""
+    for target_dir in $TARGETS; do
+        if [ -e "$BASE/$target_dir" ] && [ ! -d "$BASE/$target_dir" ]; then
+            for skill in $SELECTED; do
+                plan_add conflict "$skill" "$target_dir/$skill" "$target_dir is not a directory"
+            done
+            continue
+        fi
+        for skill in $SELECTED; do
+            rel="$target_dir/$skill"
+            path="$BASE/$rel"
+            want="$SKILLS_DIR/$skill"
+            wanted_paths=$(list_add "$wanted_paths" "$rel")
+            manifest_lookup "$rel"
+            recorded=$MANIFEST_TARGET
+            if [ -L "$path" ]; then
+                current=$(readlink "$path")
+                if [ "$current" = "$want" ] && [ -n "$recorded" ]; then
+                    plan_add ok "$skill" "$rel" "$want"
+                elif [ "$current" = "$want" ]; then
+                    plan_add unmanaged "$skill" "$rel" "$want"
+                elif [ -n "$recorded" ] && [ "$current" = "$recorded" ]; then
+                    plan_add update "$skill" "$rel" "$want"
+                else
+                    plan_add conflict "$skill" "$rel" "symlink to $current not created by skills-profile"
+                fi
+            elif [ -d "$path" ]; then
+                plan_add conflict "$skill" "$rel" "existing directory"
+            elif [ -e "$path" ]; then
+                plan_add conflict "$skill" "$rel" "existing file"
+            else
+                plan_add create "$skill" "$rel" "$want"
+            fi
+        done
+    done
+
+    for entry in $MANIFEST; do
+        rel=${entry%%"$TAB"*}
+        recorded=${entry#*"$TAB"}
+        if list_has "$wanted_paths" "$rel"; then
+            continue
+        fi
+        skill=${rel##*/}
+        path="$BASE/$rel"
+        if [ -L "$path" ]; then
+            current=$(readlink "$path")
+            if [ "$current" = "$recorded" ]; then
+                plan_add remove "$skill" "$rel" "$recorded"
+            else
+                plan_add release "$skill" "$rel" "now points to $current"
+            fi
+        elif [ -e "$path" ]; then
+            plan_add release "$skill" "$rel" "was replaced by a regular file or directory"
+        else
+            plan_add forget "$skill" "$rel" "-"
+        fi
+    done
+}
+
+# apply_plan -> ADDED, REMOVED (skill names), NEW_MANIFEST, CONFLICTS, FAILURES
+apply_plan() {
+    local line action skill rel detail path
+    ADDED="" REMOVED="" NEW_MANIFEST="" CONFLICTS=0 FAILURES=0
+    for line in $PLAN; do
+        IFS=$TAB read -r action skill rel detail <<<"$line"
+        path="$BASE/$rel"
+        case $action in
+            ok)
+                NEW_MANIFEST="${NEW_MANIFEST:+$NEW_MANIFEST$NL}$rel$TAB$detail"
+                ;;
+            unmanaged)
+                note "kept $rel (already linked, not managed by skills-profile)"
+                ;;
+            create | update)
+                if [ "$DRY_RUN" -eq 1 ]; then
+                    note "would link $rel -> $(pretty_path "$detail")"
+                    ADDED=$(list_add "$ADDED" "$skill")
+                    continue
+                fi
+                if [ "$action" = create ] && { [ -e "$path" ] || [ -L "$path" ]; }; then
+                    # Another target directory may resolve to the same place.
+                    if [ -L "$path" ] && [ "$(readlink "$path")" = "$detail" ]; then
+                        note "kept $rel (already linked)"
+                    else
+                        warn "conflict: $rel appeared while linking; left untouched"
+                        CONFLICTS=$((CONFLICTS + 1))
+                    fi
+                    continue
+                fi
+                if [ "$action" = update ]; then
+                    if ! rm -f -- "$path"; then
+                        warn "could not replace $rel"
+                        FAILURES=$((FAILURES + 1))
+                        continue
+                    fi
+                fi
+                if mkdir -p -- "$(dirname "$path")" && ln -s -- "$detail" "$path"; then
+                    note "linked $rel -> $(pretty_path "$detail")"
+                    ADDED=$(list_add "$ADDED" "$skill")
+                    NEW_MANIFEST="${NEW_MANIFEST:+$NEW_MANIFEST$NL}$rel$TAB$detail"
+                else
+                    warn "could not link $rel"
+                    FAILURES=$((FAILURES + 1))
+                fi
+                ;;
+            remove)
+                if [ "$DRY_RUN" -eq 1 ]; then
+                    note "would remove $rel"
+                    REMOVED=$(list_add "$REMOVED" "$skill")
+                    continue
+                fi
+                if [ -L "$path" ] && [ "$(readlink "$path")" = "$detail" ] && rm -f -- "$path"; then
+                    note "removed $rel"
+                    REMOVED=$(list_add "$REMOVED" "$skill")
+                else
+                    warn "could not remove $rel"
+                    FAILURES=$((FAILURES + 1))
+                    NEW_MANIFEST="${NEW_MANIFEST:+$NEW_MANIFEST$NL}$rel$TAB$detail"
+                fi
+                ;;
+            release)
+                warn "$rel $detail; left untouched and no longer managed"
+                ;;
+            forget)
+                note "forgot $rel (already removed)"
+                ;;
+            conflict)
+                warn "conflict: $rel ($detail); left untouched"
+                CONFLICTS=$((CONFLICTS + 1))
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+print_field() {
+    printf '%s%-10s%s %s\n' "$C_BOLD" "$1:" "$C_RESET" "$2"
+}
+
+print_location() {
+    print_field Scope "$SCOPE"
+    if [ "$SCOPE" = local ]; then
+        print_field Project "$(pretty_path "$BASE")"
+    else
+        print_field Config "$(pretty_path "$CONFIG_FILE")"
+    fi
+}
+
+print_header() {
+    print_location
+    if [ -n "$CFG_PROFILES" ]; then
+        print_field Profiles "$(list_join "$CFG_PROFILES" ", ")"
+    else
+        print_field Profiles "(none)"
+    fi
+    if [ -n "${INHERITED:-}" ]; then
+        print_field Inherited "$(list_join "$INHERITED" ", ")"
+    fi
+}
+
+# Annotation for skills that are only active because of a manual inclusion.
+skill_origin() {
+    if list_has "$CFG_INCLUDE" "$1" && ! list_has "$PROFILE_SKILLS" "$1"; then
+        printf '(manual inclusion)'
+    fi
+}
+
+# print_skill MARKER COLOR NAME: one skill line with its origin annotation.
+print_skill() {
+    local origin
+    origin=$(skill_origin "$3")
+    if [ -n "$origin" ]; then
+        printf '  %s%s%s %-18s %s\n' "$2" "$1" "$C_RESET" "$3" "$origin"
+    else
+        printf '  %s%s%s %s\n' "$2" "$1" "$C_RESET" "$3"
+    fi
+}
+
+# Print the result of a link reconciliation and exit with a fitting code.
+report_changes() {
+    local skill removed count targets
+    say ""
+    for skill in $SELECTED; do
+        if list_has "$ADDED" "$skill"; then
+            print_skill + "$C_GREEN" "$skill"
+        else
+            print_skill " " "" "$skill"
+        fi
+    done
+    removed=$(list_minus "$REMOVED" "$SELECTED")
+    for skill in $removed; do
+        print_skill - "$C_RED" "$skill"
+    done
+    if [ -n "$SELECTED$removed" ]; then
+        say ""
+    fi
+
+    count=$(list_count "$SELECTED")
+    if [ "$(list_count "$TARGETS")" -eq 1 ]; then
+        targets="1 target directory"
+    else
+        targets="$(list_count "$TARGETS") target directories"
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "Dry run: $(plural "$count" skill) across $targets; $(list_count "$ADDED") to add, $(list_count "$removed") to remove. Nothing was changed."
+    elif [ -z "$ADDED$removed" ]; then
+        say "Up to date: $(plural "$count" skill) active across $targets."
+    elif [ "$count" -eq 0 ]; then
+        say "No skills active; $(plural "$(list_count "$removed")" skill) removed."
+    else
+        say "$(plural "$count" skill) activated across $targets."
+    fi
+
+    if [ "$FAILURES" -gt 0 ]; then
+        die "$(plural "$FAILURES" operation) failed (see warnings above)."
+    fi
+    if [ "$CONFLICTS" -gt 0 ]; then
+        warn "$(plural "$CONFLICTS" conflict) left untouched. Remove or rename the conflicting paths, then run 'skills-profile sync'."
+        exit "$EXIT_CONFLICT"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+# Validate the selection in CFG_*, then save it and reconcile the links.
+# Nothing is written before the whole selection has been validated.
+apply_selection() {
+    local save=$1
+    compute_selection
+    load_manifest
+    plan_links
+    print_header
+    if [ "$save" = save ]; then
+        save_config
+    fi
+    apply_plan
+    save_manifest
+    report_changes
+}
+
+cmd_list() {
+    local file name description found=0
+    for file in "$PROFILES_DIR"/*.yaml; do
+        [ -f "$file" ] || continue
+        found=1
+        name=$(basename "$file" .yaml)
+        description=$(yq -r '.description // ""' "$file" 2>/dev/null || printf '(invalid YAML, run doctor)')
+        printf '  %-18s %s\n' "$name" "$description"
+    done
+    if [ "$found" -eq 0 ]; then
+        say "No profiles in $(pretty_path "$PROFILES_DIR")."
+    fi
+}
+
+cmd_skills() {
+    local dir name description found=0
+    for dir in "$SKILLS_DIR"/*/; do
+        [ -d "$dir" ] || continue
+        found=1
+        dir=${dir%/}
+        name=${dir##*/}
+        if ! valid_name "$name"; then
+            description="(invalid skill name)"
+        elif [ ! -f "$dir/SKILL.md" ]; then
+            description="(missing SKILL.md)"
+        else
+            description=$(yq --front-matter=extract -r '.description // ""' "$dir/SKILL.md" 2>/dev/null | head -n 1 || true)
+            if [ "${#description}" -gt 70 ]; then
+                description="${description:0:67}..."
+            fi
+        fi
+        printf '  %-18s %s\n' "$name" "$description"
+    done
+    if [ "$found" -eq 0 ]; then
+        say "No skills in $(pretty_path "$SKILLS_DIR")."
+    fi
+}
+
+cmd_show() {
+    local name=$1 description parents skills excludes skill
+    load_profile "$name"
+    description=$P_DESCRIPTION parents=$P_EXTENDS skills=$P_SKILLS excludes=$P_EXCLUDE
+    INHERITED=""
+    resolve_profile "$name" ""
+    print_field Profile "$name"
+    print_field File "$(pretty_path "$PROFILES_DIR/$name.yaml")"
+    [ -z "$description" ] || print_field About "$description"
+    [ -z "$parents" ] || print_field Extends "$(list_join "$parents" ", ")"
+    [ -z "$INHERITED" ] || print_field Inherited "$(list_join "$INHERITED" ", ")"
+    [ -z "$skills" ] || print_field Skills "$(list_join "$skills" ", ")"
+    [ -z "$excludes" ] || print_field Excludes "$(list_join "$excludes" ", ")"
+    say ""
+    say "Resolved skills ($(list_count "$RESOLVED")):"
+    for skill in $RESOLVED; do
+        say "  $skill"
+    done
+}
+
+cmd_use() {
+    local profile
+    CFG_PROFILES="" CFG_INCLUDE="" CFG_EXCLUDE=""
+    for profile in $1; do
+        CFG_PROFILES=$(list_add "$CFG_PROFILES" "$profile")
+    done
+    apply_selection save
+}
+
+cmd_add() {
+    local profile
+    load_config
+    for profile in $1; do
+        CFG_PROFILES=$(list_add "$CFG_PROFILES" "$profile")
+    done
+    apply_selection save
+}
+
+cmd_remove() {
+    local profile
+    load_config
+    for profile in $1; do
+        if ! list_has "$CFG_PROFILES" "$profile"; then
+            warn "profile '$profile' is not active in the $SCOPE scope"
+        fi
+        CFG_PROFILES=$(list_minus "$CFG_PROFILES" "$profile")
+    done
+    apply_selection save
+}
+
+cmd_enable() {
+    local skill
+    load_config
+    for skill in $1; do
+        require_skill "$skill" ""
+        CFG_INCLUDE=$(list_add "$CFG_INCLUDE" "$skill")
+        CFG_EXCLUDE=$(list_minus "$CFG_EXCLUDE" "$skill")
+    done
+    apply_selection save
+}
+
+cmd_disable() {
+    local skill
+    load_config
+    for skill in $1; do
+        valid_name "$skill" || die "invalid skill name '$skill'"
+        if ! skill_exists "$skill"; then
+            warn "'$skill' is not a known skill; excluding it anyway"
+        fi
+        CFG_EXCLUDE=$(list_add "$CFG_EXCLUDE" "$skill")
+        CFG_INCLUDE=$(list_minus "$CFG_INCLUDE" "$skill")
+    done
+    apply_selection save
+}
+
+cmd_sync() {
+    load_config
+    apply_selection keep
+}
+
+cmd_reset() {
+    local file_note=""
+    CFG_PROFILES="" CFG_INCLUDE="" CFG_EXCLUDE="" PROFILE_SKILLS="" SELECTED="" INHERITED=""
+    load_manifest
+    plan_links
+    print_location
+    apply_plan
+    save_manifest
+    if [ -f "$CONFIG_FILE" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            note "would remove $(pretty_path "$CONFIG_FILE")"
+        else
+            rm -f -- "$CONFIG_FILE"
+            note "removed $(pretty_path "$CONFIG_FILE")"
+        fi
+        file_note=" and cleared the selection"
+    fi
+    report_changes
+    if [ "$DRY_RUN" -eq 0 ] && [ -n "$file_note" ]; then
+        say "Removed $(pretty_path "$CONFIG_FILE")."
+    fi
+}
+
+cmd_status() {
+    local skill line action plan_skill rel detail issues stale="" problems=0 conflicts=0
+    load_config
+    compute_selection
+    load_manifest
+    plan_links
+    print_header
+    if [ -z "$CFG_PROFILES$CFG_INCLUDE$CFG_EXCLUDE" ] && [ -z "$MANIFEST" ]; then
+        say ""
+        say "No active selection. Activate one with 'skills-profile use <profile>'."
+        return 0
+    fi
+
+    say ""
+    say "Active skills:"
+    [ -n "$SELECTED" ] || say "  (none)"
+    for skill in $SELECTED; do
+        issues=""
+        for line in $PLAN; do
+            IFS=$TAB read -r action plan_skill rel detail <<<"$line"
+            [ "$plan_skill" = "$skill" ] || continue
+            case $action in
+                create) issues="${issues}${NL}missing: $rel" ;;
+                update) issues="${issues}${NL}outdated target: $rel" ;;
+                conflict)
+                    issues="${issues}${NL}conflict: $rel ($detail)"
+                    conflicts=1
+                    ;;
+            esac
+        done
+        if [ -z "$issues" ]; then
+            print_skill ✓ "$C_GREEN" "$skill"
+        else
+            problems=1
+            print_skill ✗ "$C_RED" "$skill"
+            for line in $issues; do
+                printf '      %s%s%s\n' "$C_YELLOW" "$line" "$C_RESET"
+            done
+        fi
+    done
+
+    if [ -n "$CFG_EXCLUDE" ]; then
+        say ""
+        say "Excluded:"
+        for skill in $CFG_EXCLUDE; do
+            say "  - $skill"
+        done
+    fi
+
+    for line in $PLAN; do
+        IFS=$TAB read -r action plan_skill rel detail <<<"$line"
+        case $action in
+            remove) stale="${stale}${NL}$rel (no longer selected)" ;;
+            release) stale="${stale}${NL}$rel ($detail)" ;;
+            forget) stale="${stale}${NL}$rel (already removed)" ;;
+        esac
+    done
+    if [ -n "$stale" ]; then
+        problems=1
+        say ""
+        say "Stale managed links:"
+        for line in $stale; do
+            printf '  %s%s%s\n' "$C_YELLOW" "$line" "$C_RESET"
+        done
+    fi
+
+    say ""
+    say "Targets: $(list_join "$TARGETS" ", ")"
+    if [ "$conflicts" -eq 1 ]; then
+        say "Conflicting paths are never touched: move or remove them by hand, then run 'skills-profile sync'."
+    elif [ "$problems" -eq 1 ]; then
+        say "Run 'skills-profile sync' to repair missing and stale links."
+    fi
+}
+
+doctor_ok() {
+    printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$1"
+}
+
+doctor_fail() {
+    printf '  %s✗%s %s\n' "$C_RED" "$C_RESET" "$1"
+    DOCTOR_PROBLEMS=$((DOCTOR_PROBLEMS + 1))
+}
+
+doctor_warn() {
+    printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$1"
+    DOCTOR_WARNINGS=$((DOCTOR_WARNINGS + 1))
+}
+
+# Run a validation step in a subshell; print only its error message.
+doctor_capture() {
+    # Capture stderr only: send it to the capture, discard stdout.
+    # shellcheck disable=SC2069
+    (
+        E_RED="" E_RESET=""
+        "$@"
+    ) 2>&1 >/dev/null
+}
+
+# Validation step used by doctor.
+check_selection() {
+    load_config
+    compute_selection
+}
+
+cmd_doctor() {
+    local dir name file err fm_name fm_desc count=0 line action skill rel detail entry recorded selection_ok=0
+    DOCTOR_PROBLEMS=0 DOCTOR_WARNINGS=0
+
+    say "Dependencies"
+    doctor_ok "yq: $(yq --version 2>&1)"
+    if command -v git >/dev/null 2>&1; then
+        doctor_ok "git: $(git --version)"
+    else
+        doctor_warn "git not found: the current directory is used as project root"
+    fi
+
+    say ""
+    say "Repository ($(pretty_path "$SKILLS_HOME"))"
+    for dir in "$SKILLS_DIR"/*/; do
+        [ -d "$dir" ] || continue
+        dir=${dir%/}
+        name=${dir##*/}
+        if ! valid_name "$name"; then
+            doctor_fail "skills/$name: invalid skill name"
+        elif [ ! -f "$dir/SKILL.md" ]; then
+            doctor_fail "skills/$name: missing SKILL.md"
+        else
+            count=$((count + 1))
+            fm_name=$(yq --front-matter=extract -r '.name // ""' "$dir/SKILL.md" 2>/dev/null || true)
+            fm_desc=$(yq --front-matter=extract -r '.description // ""' "$dir/SKILL.md" 2>/dev/null || true)
+            if [ -z "$fm_desc" ]; then
+                doctor_warn "skills/$name/SKILL.md: no 'description' in front matter (agents use it to pick skills)"
+            fi
+            if [ -n "$fm_name" ] && [ "$fm_name" != "$name" ]; then
+                doctor_warn "skills/$name/SKILL.md: front matter name '$fm_name' differs from directory name"
+            fi
+        fi
+    done
+    doctor_ok "$(plural "$count" skill) with SKILL.md"
+
+    count=0
+    for file in "$PROFILES_DIR"/*.yaml; do
+        [ -f "$file" ] || continue
+        name=$(basename "$file" .yaml)
+        if ! valid_name "$name"; then
+            doctor_fail "profiles/$name.yaml: invalid profile name"
+        elif err=$(doctor_capture resolve_profile "$name" ""); then
+            count=$((count + 1))
+        else
+            doctor_fail "profiles/$name.yaml: ${err#error: }"
+        fi
+    done
+    for file in "$PROFILES_DIR"/*.yml; do
+        [ -f "$file" ] || continue
+        doctor_warn "profiles/$(basename "$file"): ignored, profiles must use the .yaml extension"
+    done
+    doctor_ok "$(plural "$count" "valid profile")"
+
+    say ""
+    say "Configuration ($SCOPE: $(pretty_path "$CONFIG_FILE"))"
+    if [ ! -e "$CONFIG_FILE" ]; then
+        doctor_ok "no configuration file (nothing selected)"
+    fi
+    if ! err=$(doctor_capture load_config); then
+        doctor_fail "${err#error: }"
+    elif ! err=$(doctor_capture check_selection); then
+        doctor_fail "${err#error: }"
+    else
+        load_config
+        compute_selection
+        [ ! -e "$CONFIG_FILE" ] || doctor_ok "$(plural "$(list_count "$SELECTED")" skill) selected"
+        selection_ok=1
+    fi
+
+    say ""
+    say "Links ($(list_join "$TARGETS" ", "))"
+    load_manifest
+    for entry in $MANIFEST; do
+        rel=${entry%%"$TAB"*}
+        recorded=${entry#*"$TAB"}
+        if [ -L "$BASE/$rel" ] && [ ! -e "$BASE/$rel" ] && [ "$(readlink "$BASE/$rel")" = "$recorded" ]; then
+            doctor_fail "$rel: broken managed link to $(pretty_path "$recorded")"
+        fi
+    done
+    if [ "$selection_ok" -eq 0 ]; then
+        doctor_warn "link check skipped until the configuration is valid"
+    else
+        plan_links
+        count=0
+        for line in $PLAN; do
+            IFS=$TAB read -r action skill rel detail <<<"$line"
+            case $action in
+                ok | unmanaged) count=$((count + 1)) ;;
+                create) doctor_fail "$rel: missing link" ;;
+                update) doctor_fail "$rel: managed link has an outdated target" ;;
+                conflict) doctor_fail "$rel: conflict ($detail)" ;;
+                remove) doctor_fail "$rel: stale managed link (no longer selected)" ;;
+                release) doctor_warn "$rel: managed link $detail; it will be released on sync" ;;
+                forget) doctor_warn "$rel: managed link already removed; manifest will be cleaned on sync" ;;
+            esac
+        done
+        doctor_ok "$(plural "$count" "correct link")"
+    fi
+
+    say ""
+    if [ "$DOCTOR_PROBLEMS" -eq 0 ]; then
+        if [ "$DOCTOR_WARNINGS" -gt 0 ]; then
+            say "No problems found ($(plural "$DOCTOR_WARNINGS" warning))."
+        else
+            say "No problems found."
+        fi
+        return 0
+    fi
+    say "$(plural "$DOCTOR_PROBLEMS" problem) found. Fix the configuration, then run 'skills-profile sync'."
+    exit "$EXIT_ERROR"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+    local arg command="" args="" flags_done=0 show_help=0 count
+    setup_colors
+    for arg in "$@"; do
+        if [ "$flags_done" -eq 0 ]; then
+            case $arg in
+                --) flags_done=1; continue ;;
+                -g | --global) SCOPE=global; continue ;;
+                -n | --dry-run) DRY_RUN=1; continue ;;
+                -v | --verbose) VERBOSE=1; continue ;;
+                -h | --help) show_help=1; continue ;;
+                -*) die "unknown option '$arg' (see 'skills-profile help')" "$EXIT_USAGE" ;;
+            esac
+        fi
+        if [ -z "$command" ]; then
+            command=$arg
+        else
+            args="${args:+$args$NL}$arg"
+        fi
+    done
+
+    if [ "$show_help" -eq 1 ] || [ -z "$command" ] || [ "$command" = help ]; then
+        usage
+        return 0
+    fi
+
+    count=$(list_count "$args")
+    case $command in
+        list | skills | status | sync | reset | doctor)
+            [ "$count" -eq 0 ] || die "'$command' takes no arguments" "$EXIT_USAGE" ;;
+        show)
+            [ "$count" -eq 1 ] || die "usage: skills-profile show <profile>" "$EXIT_USAGE" ;;
+        use | add | remove)
+            [ "$count" -ge 1 ] || die "usage: skills-profile $command <profile>..." "$EXIT_USAGE" ;;
+        enable | disable)
+            [ "$count" -ge 1 ] || die "usage: skills-profile $command <skill>..." "$EXIT_USAGE" ;;
+        *)
+            die "unknown command '$command' (see 'skills-profile help')" "$EXIT_USAGE" ;;
+    esac
+
+    require_yq
+    case $command in
+        reset) ;;
+        *) setup_repository ;;
+    esac
+    case $command in
+        list | skills | show) ;;
+        *) setup_scope ;;
+    esac
+
+    case $command in
+        list) cmd_list ;;
+        skills) cmd_skills ;;
+        show) cmd_show "$args" ;;
+        use) cmd_use "$args" ;;
+        add) cmd_add "$args" ;;
+        remove) cmd_remove "$args" ;;
+        enable) cmd_enable "$args" ;;
+        disable) cmd_disable "$args" ;;
+        sync) cmd_sync ;;
+        status) cmd_status ;;
+        reset) cmd_reset ;;
+        doctor) cmd_doctor ;;
+    esac
+}
+
+main "$@"

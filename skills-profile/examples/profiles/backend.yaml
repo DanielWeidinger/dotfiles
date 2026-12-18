@@ -1,0 +1,8 @@
+name: backend
+description: Backend development
+extends:
+  - base
+skills:
+  - postgres
+  - docker
+  - terraform

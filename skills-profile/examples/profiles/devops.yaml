@@ -1,0 +1,8 @@
+name: devops
+description: Infrastructure and deployment
+extends:
+  - base
+skills:
+  - docker
+  - terraform
+  - technical-writing
