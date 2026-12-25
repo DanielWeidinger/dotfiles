@@ -84,7 +84,7 @@ input "1739:52862:VEN_06CB:00_06CB:CE7E_Touchpad" {
     # Lock
     bindsym $mod+p exec swaylock -e -f -c 000000 -i "$HOME/.wallpapers/aiwasowski1.jpg"
     # Disable notifications
-    bindsym $mod+i exec dunstctl set-paused toggle
+    bindsym $mod+i exec "dunstctl set-paused toggle && pkill -RTMIN+9 waybar"
     # File Explorer
     bindsym $mod+u exec $file_explorer
     # Browser
@@ -93,10 +93,14 @@ input "1739:52862:VEN_06CB:00_06CB:CE7E_Touchpad" {
     # Screenshots
     bindsym $mod+Print exec grimshot save area
     bindsym $mod+Shift+Print exec grimshot copy area
-    bindsym $mod+Alt+Print exec grimshot save active
-
+    bindsym $mod+Ctrl+Print exec ocr_screenshot -s
+    
+    # Headset
     bindsym $mod+c exec $HOME/.local/bin/connect_headset
     bindsym $mod+Alt+c exec $HOME/.local/bin/disconnect_headset
+
+    # VPN
+    bindsym $mod+v exec $HOME/.local/bin/connect_vpn
 
     # Function keys
     bindsym XF86AudioRaiseVolume exec ~/.local/bin/changevolume up

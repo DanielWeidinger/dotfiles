@@ -1,0 +1,27 @@
+#!/bin/bash
+# Toggle Proton VPN: disconnect if connected, otherwise connect to $city.
+
+city="Vienna"
+
+notify() {
+    echo "$1"
+    dunstify -a "connect_vpn" "Proton VPN" "$1" -t 3000 2>/dev/null
+}
+
+# `protonvpn status` exits 0 whether or not it is connected, so match its text.
+if ! status=$(protonvpn status 2>&1); then
+    notify "Could not get status: $status"
+    exit 1
+fi
+
+if grep -q "^Status: Connected" <<<"$status"; then
+    action=(disconnect)
+else
+    action=(connect --city "$city")
+    notify "Connecting to $city..."
+fi
+
+output=$(protonvpn "${action[@]}" 2>&1)
+code=$?
+notify "$output"
+exit "$code"

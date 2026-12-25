@@ -18,12 +18,15 @@ mdl() {
 qp() {
     timestamp=$(date +%s)
     base_path="$HOME/tmp/scripts"
-    file_name="$timestamp.py"
-    file_path="$base_path/$file_name"
+    folder_name="$timestamp"
+    folder_path="$base_path/$folder_name"
+    mkdir "$folder_path"
+    file_name="main.py"
+    file_path="$folder_path/$file_name"
     cp "$HOME/.local/share/templates/basic.py" "$file_path"
     eval "$(conda shell.bash hook)"
     conda activate scripts
-    cd $base_path
+    cd $folder_path
     nvim $file_name
 }
 
@@ -39,4 +42,4 @@ philo(){
     cp "$HOME/Philosophie/0_Templates/$proj_type" $2 -r
 }
 
-alias avante='nvim -c "lua vim.defer_fn(function()require(\"avante.api\").zen_mode()end, 100)"'
+alias ccw="claude --worktree"

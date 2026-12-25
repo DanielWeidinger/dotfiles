@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Take a screenshot with grimshot, OCR it with tesseract, copy the text to the clipboard.
+set -euo pipefail
+
+target=area
+langs="spa"
+copy=1
+notify=1
+subtitle=0
+threshold=90
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [-t target] [-l langs] [-s] [-T percent] [-p] [-n]
+  -t  grimshot target: area (default) | active | window | output | screen
+  -l  tesseract languages, default "$langs" (available: $(tesseract --list-langs 2>/dev/null | tail -n +2 | paste -sd ' '))
+  -s  subtitle mode: keep only bright (white/yellow) text, output a single line
+  -T  brightness threshold for -s in percent, default $threshold (lower it if letters break up)
+  -p  print to stdout only, don't copy to clipboard
+  -n  no notification
+EOF
+}
+
+while getopts "t:l:sT:pnh" opt; do
+    case "$opt" in
+    t) target="$OPTARG" ;;
+    l) langs="$OPTARG" ;;
+    s) subtitle=1 ;;
+    T) threshold="$OPTARG" ;;
+    p) copy=0 ;;
+    n) notify=0 ;;
+    h)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+done
+
+notify() {
+    if ((notify)); then
+        dunstify -a ocr_screenshot -t 3000 "$@" || true
+    fi
+}
+
+tmp=$(mktemp --suffix=.png)
+trap 'rm -f "$tmp"' EXIT
+
+# grimshot fails when the selection is cancelled (Esc) -> exit quietly
+grimshot save "$target" "$tmp" >/dev/null 2>&1 || exit 1
+
+# tesseract wants dark text on a light background at ~300 DPI, screen text is small -> upscale
+if ((subtitle)); then
+    # min(R,G) keeps white and yellow text bright while darkening most backgrounds,
+    # thresholding then drops the black outline and the video behind it
+    magick "$tmp" -alpha off -channel R,G -separate +channel -evaluate-sequence min \
+        -resize 300% -threshold "${threshold}%" -negate \
+        -bordercolor white -border 20 -units PixelsPerInch -density 300 "$tmp"
+    psm=6
+else
+    magick "$tmp" -alpha off -colorspace Gray -resize 300% -units PixelsPerInch -density 300 "$tmp"
+    psm=3
+fi
+
+# drop tesseract's trailing form feed and squeeze repeated blank lines
+text=$(tesseract "$tmp" - -l "$langs" --psm "$psm" --dpi 300 2>/dev/null | tr -d '\f' | cat -s)
+
+if ((subtitle)); then
+    # join lines, read a lone "|" as "I" and drop junk tokens (mostly non-letters, e.g. "__—v_-—")
+    text=$(paste -sd ' ' <<<"$text" | awk '{
+        out = ""
+        for (i = 1; i <= NF; i++) {
+            if ($i == "|") $i = "I"
+            t = $i
+            if (gsub(/[[:alnum:]]/, "", t) * 2 >= length($i)) out = out (out == "" ? "" : " ") $i
+        }
+        print out
+    }')
+fi
+
+if [[ -z "${text//[[:space:]]/}" ]]; then
+    notify "OCR" "No text found"
+    exit 1
+fi
+
+printf '%s\n' "$text"
+
+if ((copy)); then
+    printf '%s' "$text" | wl-copy
+    notify "OCR copied" "$(head -c 200 <<<"$text")"
+fi
