@@ -152,6 +152,7 @@ return packer.startup(function(use)
         end,
     }) -- Floating window lsp signature
     use("lewis6991/hover.nvim")
+    use("b0o/schemastore.nvim") -- JSON/YAML schemas for jsonls and yamlls
 
     -- Snippets
     use({
