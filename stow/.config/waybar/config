@@ -3,7 +3,7 @@
     "position": "top",
     "modules-left": ["sway/workspaces"],
     "modules-center": [ "sway/mode", "sway/window"],
-    "modules-right": [ "backlight", "custom/keyboard", "network", "cpu", "memory", "battery", "pulseaudio", "clock" ],
+    "modules-right": [ "backlight", "custom/keyboard", "network", "cpu", "memory", "battery", "pulseaudio", "custom/dunst", "clock" ],
     "sway/workspaces": {
         "disable-scroll": true,
         "all-outputs": true,
@@ -101,6 +101,18 @@
         "format": " {icon0} {icon1} {icon2} {icon3} {icon4} {icon5} {icon6} {icon7} ",
         "format-icons": ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"],
         "on-click": "alacritty -e btm"
+    },
+    "custom/dunst": {
+        "exec": "[ \"$(dunstctl is-paused)\" = true ] && echo '{\"alt\":\"paused\",\"class\":\"paused\",\"tooltip\":\"Notifications paused\"}' || echo '{\"alt\":\"active\",\"class\":\"active\",\"tooltip\":\"Notifications on\"}'",
+        "return-type": "json",
+        "format": " {icon} ",
+        "format-icons": {
+            "active": "\uf0f3",
+            "paused": "\uf1f6"
+        },
+        "interval": "once",
+        "signal": 9,
+        "on-click": "dunstctl set-paused toggle"
     },
     "sway/mode": {
         "format": " 󰩨 {} ",

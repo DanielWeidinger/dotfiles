@@ -1,6 +1,6 @@
 #!/usr/bin/expect -f
 
-set device "38:18:4C:BE:D2:77"
+set device "58:18:62:13:40:21"
 set timeout 10
 
 spawn /bin/bash

@@ -1,1 +1,8 @@
 stow/.config/lazygit/state.yml
+stow/.config/lazygit/state.yml.lock
+stow/.config/lazygit/github_pull_requests.json
+stow/.local/bin/uv
+stow/.local/bin/uvx
+stow/.local/bin/jupyter-notebook
+stow/.local/bin/local-ai
+stow/.config/systemd/user/sockets.target.wants/
