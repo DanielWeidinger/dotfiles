@@ -175,9 +175,6 @@ return packer.startup(function(use)
         "ThePrimeagen/99",
     })
 
-    --Macros
-    use({ "kr40/nvim-macros" })
-
     --Latex
     use({
         "lervag/vimtex",
